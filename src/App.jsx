@@ -117,6 +117,7 @@ const I18N = {
       'Shared appreciation for its wear'
     ],
     confirmEntrust: 'Confirm & Reveal Identity',
+    reopenEntrustBtn: 'Reopen (Admin)',
     newModalTitle: 'Offer a Cherished Item',
     editModalTitle: 'Edit Your Keepsake',
     itemTitleLabel: 'Item Name',
@@ -229,6 +230,7 @@ const I18N = {
       '他懂得欣賞這件物品的歲月痕跡'
     ],
     confirmEntrust: '確認託付並揭曉身分',
+    reopenEntrustBtn: '撤銷結算（管理員）',
     newModalTitle: '刊登一件有故事的舊物',
     editModalTitle: '編輯你的舊物貼文',
     itemTitleLabel: '物品名稱',
@@ -625,28 +627,51 @@ export default function App() {
   const isPushingRef = React.useRef(false);
   const deletedArtifactIdsRef = React.useRef(new Set());
   const deletedVowIdsRef = React.useRef(new Set());
+  const activeUserIdRef = React.useRef(currentUser?.id || '');
+  const isAdminRef = React.useRef(false);
+  const explicitEntrustMutationsRef = React.useRef(new Map()); // artifactId -> { entrustedToVowId, entrustReason }
 
-  // Safe Merge Helper: combines cloud and local arrays by ID so concurrent posts NEVER overwrite each other
-  const mergeArtifactsSafe = (cloudList, localList, deletedArts = new Set(), deletedVows = new Set()) => {
+  useEffect(() => {
+    activeUserIdRef.current = currentUser?.id || '';
+  }, [currentUser]);
+
+  // Strict Non-Destructive Merge:
+  // 1) Never lets one user overwrite another user's post fields, coordinates, or status.
+  // 2) Never auto-entrusts an open post from stale local cache — cloud entrustment status is authoritative
+  //    unless the owner/admin explicitly triggered an entrust/reopen action in this session.
+  // 3) Vows are union-merged by ID so concurrent comments never vanish or overwrite each other.
+  const mergeArtifactsSafe = (
+    cloudList,
+    localList,
+    deletedArts = new Set(),
+    deletedVows = new Set(),
+    explicitEntrustMap = new Map()
+  ) => {
     const map = new Map();
     const order = [];
 
     (Array.isArray(cloudList) ? cloudList : []).forEach((item) => {
       if (!item || !item.id || deletedArts.has(item.id)) return;
-      map.set(item.id, { ...item });
+      map.set(item.id, { ...item, vows: Array.isArray(item.vows) ? [...item.vows] : [] });
       order.push(item.id);
     });
 
     (Array.isArray(localList) ? localList : []).forEach((localItem) => {
       if (!localItem || !localItem.id || deletedArts.has(localItem.id)) return;
       if (!map.has(localItem.id)) {
-        map.set(localItem.id, { ...localItem });
+        // Brand-new post created locally that hasn't reached cloud yet
+        map.set(localItem.id, {
+          ...localItem,
+          vows: Array.isArray(localItem.vows) ? [...localItem.vows] : []
+        });
         order.unshift(localItem.id);
       } else {
-        const existing = map.get(localItem.id);
+        const cloudItem = map.get(localItem.id);
+
+        // Union-merge vows by ID (append-only unless explicitly deleted by Admin)
         const vowMap = new Map();
         const vowOrder = [];
-        (Array.isArray(existing.vows) ? existing.vows : []).forEach((v) => {
+        (Array.isArray(cloudItem.vows) ? cloudItem.vows : []).forEach((v) => {
           if (!v || !v.id || deletedVows.has(v.id)) return;
           vowMap.set(v.id, { ...v });
           vowOrder.push(v.id);
@@ -665,9 +690,35 @@ export default function App() {
           }
         });
 
+        // Only allow local post edits if current user is the post's owner or active Admin
+        const canEditContent =
+          (activeUserIdRef.current && cloudItem.ownerId === activeUserIdRef.current) ||
+          isAdminRef.current;
+
+        // Entrustment state: cloud is authoritative unless explicitly changed in this session
+        let finalEntrustedId = cloudItem.entrustedToVowId || null;
+        let finalEntrustReason = cloudItem.entrustReason || '';
+        if (explicitEntrustMap.has(localItem.id)) {
+          const override = explicitEntrustMap.get(localItem.id);
+          finalEntrustedId = override.entrustedToVowId;
+          finalEntrustReason = override.entrustReason;
+        }
+
         map.set(localItem.id, {
-          ...existing,
-          ...localItem,
+          ...cloudItem,
+          ...(canEditContent
+            ? {
+                title: localItem.title,
+                companionTime: localItem.companionTime,
+                story: localItem.story,
+                mainPhoto: localItem.mainPhoto,
+                scarPhoto: localItem.scarPhoto,
+                x: localItem.x,
+                y: localItem.y
+              }
+            : {}),
+          entrustedToVowId: finalEntrustedId,
+          entrustReason: finalEntrustReason,
           vows: vowOrder.map((vid) => vowMap.get(vid))
         });
       }
@@ -742,7 +793,13 @@ export default function App() {
             setArtifacts((prevLocal) =>
               isInitial
                 ? cloudArts
-                : mergeArtifactsSafe(cloudArts, prevLocal, deletedArtifactIdsRef.current, deletedVowIdsRef.current)
+                : mergeArtifactsSafe(
+                    cloudArts,
+                    prevLocal,
+                    deletedArtifactIdsRef.current,
+                    deletedVowIdsRef.current,
+                    explicitEntrustMutationsRef.current
+                  )
             );
           } else if (isInitial) {
             const fallbackArts = artifacts.length > 0 ? artifacts : INITIAL_ARTIFACTS;
@@ -789,7 +846,13 @@ export default function App() {
             isRemoteUpdateRef.current = true;
             if (Array.isArray(payload.new.artifacts)) {
               setArtifacts((prevLocal) =>
-                mergeArtifactsSafe(payload.new.artifacts, prevLocal, deletedArtifactIdsRef.current, deletedVowIdsRef.current)
+                mergeArtifactsSafe(
+                  payload.new.artifacts,
+                  prevLocal,
+                  deletedArtifactIdsRef.current,
+                  deletedVowIdsRef.current,
+                  explicitEntrustMutationsRef.current
+                )
               );
             }
             if (Array.isArray(payload.new.villagers)) {
@@ -811,7 +874,7 @@ export default function App() {
     };
   }, []);
 
-  // 2. Read-Before-Write Safe Push: fetches latest cloud state & merges before saving so concurrent posts never vanish
+  // 2. Read-Before-Write Safe Push: fetches latest cloud state & merges before saving so concurrent posts never vanish or overwrite others
   const pushStateToCloud = async (nextArtifacts, nextVillagers) => {
     isPushingRef.current = true;
     try {
@@ -833,7 +896,8 @@ export default function App() {
             latestCloud.artifacts,
             nextArtifacts,
             deletedArtifactIdsRef.current,
-            deletedVowIdsRef.current
+            deletedVowIdsRef.current,
+            explicitEntrustMutationsRef.current
           )
         : nextArtifacts;
 
@@ -851,6 +915,7 @@ export default function App() {
       if (!error) {
         setCloudStatus('connected');
         setCloudErrorMsg('');
+        explicitEntrustMutationsRef.current.clear();
         if (latestCloud && safeArtifacts.length !== nextArtifacts.length) {
           isRemoteUpdateRef.current = true;
           setArtifacts(safeArtifacts);
@@ -1027,6 +1092,8 @@ export default function App() {
   const handleSaveEditedArtifact = (e) => {
     e.preventDefault();
     if (!selectedArtifact || !editTitle.trim() || !editStory.trim()) return;
+    // Strict ownership guard: only the post owner or Admin can modify a keepsake
+    if (selectedArtifact.ownerId !== currentUser?.id && !isAdmin) return;
     setArtifacts((prev) =>
       prev.map((a) =>
         a.id === selectedArtifact.id
@@ -1148,15 +1215,26 @@ export default function App() {
   };
 
   const handleConfirmEntrust = () => {
-    if (!entrustTarget) return;
+    if (!entrustTarget || !currentUser) return;
     const { artifactId, vow } = entrustTarget;
+    const targetArt = artifacts.find((a) => a.id === artifactId);
+    // Strict owner verification: prevents accidental or non-owner entrustment
+    if (!targetArt || targetArt.ownerId !== currentUser.id || targetArt.entrustedToVowId) {
+      setEntrustTarget(null);
+      return;
+    }
+    const chosenReason = entrustReason || t.reasons[0];
+    explicitEntrustMutationsRef.current.set(artifactId, {
+      entrustedToVowId: vow.id,
+      entrustReason: chosenReason
+    });
     setArtifacts((prev) =>
       prev.map((a) =>
         a.id === artifactId
           ? {
               ...a,
               entrustedToVowId: vow.id,
-              entrustReason: entrustReason || t.reasons[0]
+              entrustReason: chosenReason
             }
           : a
       )
@@ -1165,12 +1243,26 @@ export default function App() {
     setEntrustReason('');
   };
 
+  const handleAdminReopenArtifact = (artifactId) => {
+    if (!isAdmin) return;
+    explicitEntrustMutationsRef.current.set(artifactId, {
+      entrustedToVowId: null,
+      entrustReason: ''
+    });
+    setArtifacts((prev) =>
+      prev.map((a) =>
+        a.id === artifactId ? { ...a, entrustedToVowId: null, entrustReason: '' } : a
+      )
+    );
+  };
+
   // ==========================================================================
   // HANDLERS: ADMIN (PIN 8476)
   // ==========================================================================
   const handleAdminButtonClick = () => {
     if (isAdmin) {
       setIsAdmin(false);
+      isAdminRef.current = false;
       setMovingArtifactId(null);
     } else {
       setPinInput('');
@@ -1183,6 +1275,7 @@ export default function App() {
     e.preventDefault();
     if (pinInput === '8476') {
       setIsAdmin(true);
+      isAdminRef.current = true;
       setShowPinModal(false);
       setPinError(false);
     } else {
@@ -1200,6 +1293,7 @@ export default function App() {
   };
 
   const handleMoveListOrder = (index, dir) => {
+    if (!isAdmin) return;
     const target = index + dir;
     if (target < 0 || target >= artifacts.length) return;
     const copy = [...artifacts];
@@ -1209,12 +1303,14 @@ export default function App() {
   };
 
   const handleDeleteArtifact = (artifactId) => {
+    if (!isAdmin) return;
     deletedArtifactIdsRef.current.add(artifactId);
     setArtifacts((prev) => prev.filter((a) => a.id !== artifactId));
     if (selectedArtifactId === artifactId) setSelectedArtifactId(null);
   };
 
   const handleDeleteVow = (artifactId, vowId) => {
+    if (!isAdmin) return;
     deletedVowIdsRef.current.add(vowId);
     setArtifacts((prev) =>
       prev.map((a) =>
@@ -2214,15 +2310,26 @@ export default function App() {
 
               {/* Entrusted Status Banner */}
               {selectedArtifact.entrustedToVowId && (
-                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3 flex items-center gap-2.5">
-                  <Award className="w-5 h-5 text-amber-600 shrink-0" />
-                  <div className="text-xs text-amber-900">
-                    <span className="font-bold">{t.winnerBanner}: </span>
-                    {
-                      selectedArtifact.vows.find((v) => v.id === selectedArtifact.entrustedToVowId)
-                        ?.bidderName
-                    }
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3 flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5">
+                    <Award className="w-5 h-5 text-amber-600 shrink-0" />
+                    <div className="text-xs text-amber-900">
+                      <span className="font-bold">{t.winnerBanner}: </span>
+                      {
+                        selectedArtifact.vows.find((v) => v.id === selectedArtifact.entrustedToVowId)
+                          ?.bidderName
+                      }
+                    </div>
                   </div>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => handleAdminReopenArtifact(selectedArtifact.id)}
+                      className="shrink-0 px-2.5 py-1 rounded-full bg-white border border-amber-300 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
+                    >
+                      {t.reopenEntrustBtn}
+                    </button>
+                  )}
                 </div>
               )}
 
