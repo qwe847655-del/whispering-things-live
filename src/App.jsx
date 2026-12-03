@@ -622,6 +622,70 @@ export default function App() {
   const isRemoteUpdateRef = React.useRef(false);
   const hasLoadedCloudRef = React.useRef(false);
   const lastUpdatedAtRef = React.useRef('');
+  const isPushingRef = React.useRef(false);
+  const deletedArtifactIdsRef = React.useRef(new Set());
+  const deletedVowIdsRef = React.useRef(new Set());
+
+  // Safe Merge Helper: combines cloud and local arrays by ID so concurrent posts NEVER overwrite each other
+  const mergeArtifactsSafe = (cloudList, localList, deletedArts = new Set(), deletedVows = new Set()) => {
+    const map = new Map();
+    const order = [];
+
+    (Array.isArray(cloudList) ? cloudList : []).forEach((item) => {
+      if (!item || !item.id || deletedArts.has(item.id)) return;
+      map.set(item.id, { ...item });
+      order.push(item.id);
+    });
+
+    (Array.isArray(localList) ? localList : []).forEach((localItem) => {
+      if (!localItem || !localItem.id || deletedArts.has(localItem.id)) return;
+      if (!map.has(localItem.id)) {
+        map.set(localItem.id, { ...localItem });
+        order.unshift(localItem.id);
+      } else {
+        const existing = map.get(localItem.id);
+        const vowMap = new Map();
+        const vowOrder = [];
+        (Array.isArray(existing.vows) ? existing.vows : []).forEach((v) => {
+          if (!v || !v.id || deletedVows.has(v.id)) return;
+          vowMap.set(v.id, { ...v });
+          vowOrder.push(v.id);
+        });
+        (Array.isArray(localItem.vows) ? localItem.vows : []).forEach((lv) => {
+          if (!lv || !lv.id || deletedVows.has(lv.id)) return;
+          if (!vowMap.has(lv.id)) {
+            vowMap.set(lv.id, { ...lv });
+            vowOrder.unshift(lv.id);
+          } else {
+            const ev = vowMap.get(lv.id);
+            vowMap.set(lv.id, {
+              ...ev,
+              resonates: Math.max(ev.resonates || 0, lv.resonates || 0)
+            });
+          }
+        });
+
+        map.set(localItem.id, {
+          ...existing,
+          ...localItem,
+          vows: vowOrder.map((vid) => vowMap.get(vid))
+        });
+      }
+    });
+
+    return order.map((id) => map.get(id)).filter(Boolean);
+  };
+
+  const mergeVillagersSafe = (cloudList, localList) => {
+    const map = new Map();
+    (Array.isArray(cloudList) ? cloudList : []).forEach((v) => {
+      if (v && v.id) map.set(v.id, v);
+    });
+    (Array.isArray(localList) ? localList : []).forEach((v) => {
+      if (v && v.id && !map.has(v.id)) map.set(v.id, v);
+    });
+    return Array.from(map.values());
+  };
 
   // 1. Initial Fetch + Realtime + 4-second Auto-Polling Fallback from Supabase
   useEffect(() => {
@@ -629,6 +693,7 @@ export default function App() {
     let pollTimer;
 
     async function syncFromCloud(isInitial = false) {
+      if (isPushingRef.current) return;
       try {
         const { data, error } = await supabase
           .from('village_state')
@@ -644,13 +709,13 @@ export default function App() {
         }
 
         if (!data) {
-          // Row 'main' does not exist yet — create it automatically!
+          const seedArts = artifacts.length > 0 ? artifacts : INITIAL_ARTIFACTS;
           const { error: insertErr } = await supabase
             .from('village_state')
             .upsert({
               id: 'main',
-              artifacts: INITIAL_ARTIFACTS,
-              villagers: [],
+              artifacts: seedArts,
+              villagers: villagers,
               updated_at: new Date().toISOString()
             });
           if (!insertErr) {
@@ -674,19 +739,24 @@ export default function App() {
           const cloudVils = Array.isArray(data.villagers) ? data.villagers : [];
 
           if (cloudArts.length > 0) {
-            setArtifacts(cloudArts);
+            setArtifacts((prevLocal) =>
+              isInitial
+                ? cloudArts
+                : mergeArtifactsSafe(cloudArts, prevLocal, deletedArtifactIdsRef.current, deletedVowIdsRef.current)
+            );
           } else if (isInitial) {
+            const fallbackArts = artifacts.length > 0 ? artifacts : INITIAL_ARTIFACTS;
             await supabase.from('village_state').upsert({
               id: 'main',
-              artifacts: INITIAL_ARTIFACTS,
-              villagers: cloudVils,
+              artifacts: fallbackArts,
+              villagers: cloudVils.length > 0 ? cloudVils : villagers,
               updated_at: new Date().toISOString()
             });
-            setArtifacts(INITIAL_ARTIFACTS);
+            setArtifacts(fallbackArts);
           }
 
           if (cloudVils.length > 0) {
-            setVillagers(cloudVils);
+            setVillagers((prevVils) => (isInitial ? cloudVils : mergeVillagersSafe(cloudVils, prevVils)));
           }
 
           setTimeout(() => {
@@ -704,7 +774,6 @@ export default function App() {
 
     syncFromCloud(true);
 
-    // Background polling every 4 seconds guarantees cross-device sync even without Realtime toggle
     pollTimer = setInterval(() => {
       if (!document.hidden) syncFromCloud(false);
     }, 4000);
@@ -715,14 +784,16 @@ export default function App() {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'village_state', filter: 'id=eq.main' },
         (payload) => {
-          if (payload.new) {
+          if (payload.new && !isPushingRef.current) {
             lastUpdatedAtRef.current = payload.new.updated_at || '';
             isRemoteUpdateRef.current = true;
             if (Array.isArray(payload.new.artifacts)) {
-              setArtifacts(payload.new.artifacts);
+              setArtifacts((prevLocal) =>
+                mergeArtifactsSafe(payload.new.artifacts, prevLocal, deletedArtifactIdsRef.current, deletedVowIdsRef.current)
+              );
             }
             if (Array.isArray(payload.new.villagers)) {
-              setVillagers(payload.new.villagers);
+              setVillagers((prevVils) => mergeVillagersSafe(payload.new.villagers, prevVils));
             }
             setCloudStatus('connected');
             setCloudErrorMsg('');
@@ -740,19 +811,59 @@ export default function App() {
     };
   }, []);
 
-  // 2. Push local changes to Supabase Cloud + keep localStorage backup
+  // 2. Read-Before-Write Safe Push: fetches latest cloud state & merges before saving so concurrent posts never vanish
   const pushStateToCloud = async (nextArtifacts, nextVillagers) => {
-    const ts = new Date().toISOString();
-    lastUpdatedAtRef.current = ts;
-    const { error } = await supabase
-      .from('village_state')
-      .upsert({ id: 'main', artifacts: nextArtifacts, villagers: nextVillagers, updated_at: ts });
-    if (!error) {
-      setCloudStatus('connected');
-      setCloudErrorMsg('');
-    } else {
-      setCloudStatus('offline');
-      setCloudErrorMsg(error.message || 'Write failed');
+    isPushingRef.current = true;
+    try {
+      const { data: latestCloud, error: fetchErr } = await supabase
+        .from('village_state')
+        .select('artifacts, villagers')
+        .eq('id', 'main')
+        .maybeSingle();
+
+      // Abort push if network/permission failed so we never overwrite cloud with stale offline state
+      if (fetchErr) {
+        setCloudStatus('offline');
+        setCloudErrorMsg(fetchErr.message || 'Sync read failed');
+        return;
+      }
+
+      const safeArtifacts = latestCloud
+        ? mergeArtifactsSafe(
+            latestCloud.artifacts,
+            nextArtifacts,
+            deletedArtifactIdsRef.current,
+            deletedVowIdsRef.current
+          )
+        : nextArtifacts;
+
+      const safeVillagers = latestCloud
+        ? mergeVillagersSafe(latestCloud.villagers, nextVillagers)
+        : nextVillagers;
+
+      const ts = new Date().toISOString();
+      lastUpdatedAtRef.current = ts;
+
+      const { error } = await supabase
+        .from('village_state')
+        .upsert({ id: 'main', artifacts: safeArtifacts, villagers: safeVillagers, updated_at: ts });
+
+      if (!error) {
+        setCloudStatus('connected');
+        setCloudErrorMsg('');
+        if (latestCloud && safeArtifacts.length !== nextArtifacts.length) {
+          isRemoteUpdateRef.current = true;
+          setArtifacts(safeArtifacts);
+          setTimeout(() => {
+            isRemoteUpdateRef.current = false;
+          }, 200);
+        }
+      } else {
+        setCloudStatus('offline');
+        setCloudErrorMsg(error.message || 'Write failed');
+      }
+    } finally {
+      isPushingRef.current = false;
     }
   };
 
@@ -1098,11 +1209,13 @@ export default function App() {
   };
 
   const handleDeleteArtifact = (artifactId) => {
+    deletedArtifactIdsRef.current.add(artifactId);
     setArtifacts((prev) => prev.filter((a) => a.id !== artifactId));
     if (selectedArtifactId === artifactId) setSelectedArtifactId(null);
   };
 
   const handleDeleteVow = (artifactId, vowId) => {
+    deletedVowIdsRef.current.add(vowId);
     setArtifacts((prev) =>
       prev.map((a) =>
         a.id === artifactId ? { ...a, vows: a.vows.filter((v) => v.id !== vowId) } : a
